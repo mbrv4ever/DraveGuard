@@ -12,3 +12,5 @@ dist/
 *_cfg.json
 *favorites*.json
 portfolio.json
+target/
+cache/
