@@ -1,6 +1,6 @@
 [package]
 name = "drave_guard"
-version = "2.0.0"
+version = "2.0.1"
 edition = "2021"
 description = "DraveGuard - beveiliging en opschonen voor Windows (Dravenlock, Roger & Claudio)"
 license = "GPL-3.0-or-later"

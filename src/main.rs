@@ -19,7 +19,7 @@ mod wachter;
 mod onderhoud;
 mod telefoon;
 
-const VERSIE: &str = "2.0";
+const VERSIE: &str = "2.0.1";
 const DONEER: &str = "https://paypal.me/roger076";
 const MAIL: &str = "service@dravenlock.nl";
 
@@ -626,9 +626,16 @@ fn scan_cat(c: &mut Cat, stop: &AtomicBool) {
 }
 fn naar_prullenbak(paden: &[PathBuf]) -> (usize, u64, usize) {
     let (mut n, mut b, mut f) = (0, 0, 0);
-    for p in paden {
+    let mut los: Vec<PathBuf> = vec![];
+    // eerst in porties van 200 tegelijk (veel sneller dan een voor een)
+    for portie in paden.chunks(200) {
+        let groot: Vec<u64> = portie.iter().map(|p| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0)).collect();
+        let _ = trash::delete_all(portie);
+        for (p, g) in portie.iter().zip(groot) { if p.exists() { los.push(p.clone()); } else { n += 1; b += g; } }
+    }
+    for p in &los {
         let g = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
-        match trash::delete(p) { Ok(_) => { n += 1; b += g; } Err(_) => {
+        match trash::delete(p) { Ok(_) if !p.exists() => { n += 1; b += g; } _ => {
             // tijdelijke bestanden die niet naar de Prullenbak kunnen (systeemmap): gewoon weg, alleen in tijdelijke mappen
             let laag = p.to_string_lossy().to_lowercase();
             if (laag.contains("\\temp\\") || laag.contains("\\cache\\") || laag.contains("dxcache") || laag.contains("d3dscache")) && std::fs::remove_file(p).is_ok() { n += 1; b += g; } else { f += 1; }
@@ -737,6 +744,8 @@ struct App {
     upd_klus: Option<Arc<Klus<Result<usize, String>>>>,
     cats: Vec<Cat>,
     cat_klus: Option<Arc<Klus<Vec<Cat>>>>,
+    opruim_klus: Option<Arc<Klus<(usize, u64, usize)>>>,
+    opruim_uitslag: Option<(String, bool)>,
     extra: Extra,
     dub_klus: Option<Arc<Klus<Vec<Vec<(PathBuf, u64)>>>>>,
     groot_klus: Option<Arc<Klus<Vec<(PathBuf, u64)>>>>,
@@ -763,7 +772,7 @@ impl App {
         let aantal_sigs = db.tel();
         let quar = db.quar_lijst();
         let mut a = App { db, tab: Tab::Overzicht, checks: None, check_klus: None, scan: None, vondsten: vec![], gekozen_vondst: None, sleutel, upd_klus: None,
-            cats: categorieen(), cat_klus: None, extra: Extra::Rommel, dub_klus: None, groot_klus: None, oud_klus: None, lijst: vec![], quar, vraag: None, melding: None,
+            cats: categorieen(), cat_klus: None, opruim_klus: None, opruim_uitslag: None, extra: Extra::Rommel, dub_klus: None, groot_klus: None, oud_klus: None, lijst: vec![], quar, vraag: None, melding: None,
             aantal_sigs, clam: zoek_clamscan().is_some(), systeem: systeem::Systeem::new(), drivers: drivers::Drivers::new(), wachter: wachter::WachterTab::new(),
             onderhoud: onderhoud::Onderhoud::new(), telefoon: telefoon::Telefoon::new(&db2), hwnd_gezet: false, tray_gemeld: false };
         a.check_klus = Some(klus(|_| controles()));
@@ -950,22 +959,50 @@ impl App {
         ui.add_space(6.0);
         match self.extra {
             Extra::Rommel => {
+                if let Some(k) = self.opruim_klus.clone() {
+                    if let Some((n, b, f)) = k.uit.lock().unwrap().take() {
+                        self.opruim_klus = None;
+                        let mut tekst = format!("{} {} {} {}.", n, t("bestanden naar de Prullenbak,", "files moved to the Recycle Bin,"), mens(b), t("vrijgemaakt", "freed"));
+                        if f > 0 { tekst.push_str(&format!(" {} {}", f, t("bestanden konden niet weg: ze zijn nog in gebruik of vragen beheerdersrechten. Dat is normaal.", "files could not be removed: they are in use or need administrator rights. That's normal."))); }
+                        self.meld(tekst.clone());
+                        self.opruim_uitslag = Some((tekst, n > 0));
+                        self.zoek_rommel();
+                    } else {
+                        ui.horizontal(|ui| { ui.spinner(); ui.label(RichText::new(t("Bezig met opruimen... dit kan even duren.", "Cleaning up... this can take a moment.")).size(18.0)); });
+                        ctx.request_repaint_after(Duration::from_millis(200)); return;
+                    }
+                }
                 if let Some(k) = self.cat_klus.clone() {
                     if let Some(c) = k.uit.lock().unwrap().take() { self.cats = c; self.cat_klus = None; }
                     else { ui.horizontal(|ui| { ui.spinner(); ui.label(RichText::new(t("Rommel zoeken...", "Looking for junk...")).size(18.0)); }); ctx.request_repaint_after(Duration::from_millis(200)); return; }
                 }
                 ui.horizontal(|ui| {
-                    if Self::knop(ui, t("🔎 Zoek rommel", "🔎 Find junk"), true).clicked() { self.zoek_rommel(); }
+                    if Self::knop(ui, t("🔎 Zoek rommel", "🔎 Find junk"), true).clicked() { self.opruim_uitslag = None; self.zoek_rommel(); }
                     let totaal: u64 = self.cats.iter().filter(|c| c.aan).map(|c| c.bytes).sum();
                     if totaal > 0 && Self::knop(ui, &format!("{} ({})", t("Nu opschonen", "Clean now"), mens(totaal)), false).clicked() {
                         let paden: Vec<PathBuf> = self.cats.iter().filter(|c| c.aan).flat_map(|c| c.bestanden.clone()).collect();
-                        let (n, b, f) = naar_prullenbak(&paden);
-                        self.meld(format!("{} {} {} {}.{}", n, t("bestanden opgeruimd,", "files cleaned,"), mens(b), t("vrijgemaakt", "freed"),
-                            if f > 0 { format!(" {} {}", f, t("bestanden waren in gebruik en zijn blijven staan (dat is normaal).", "files were in use and were left (that's normal).")) } else { String::new() }));
-                        self.zoek_rommel();
+                        self.opruim_uitslag = None;
+                        self.opruim_klus = Some(klus(move |_| naar_prullenbak(&paden)));
                     }
                     if Self::knop(ui, t("🗑 Prullenbak legen", "🗑 Empty Recycle Bin"), false).clicked() { self.vraag = Some(Vraag::Prullenbak); }
                 });
+                if let Some((tekst, goed)) = &self.opruim_uitslag {
+                    ui.add_space(6.0);
+                    egui::Frame::new().fill(PANEL2).corner_radius(8.0).inner_margin(egui::Margin::symmetric(12, 8)).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(RichText::new(format!("{}  {}", if *goed { t("Klaar!", "Done!") } else { t("Let op:", "Note:") }, tekst)).size(17.0).color(if *goed { ACCENT2 } else { LETOP }));
+                        ui.label(RichText::new(t("Wat nu nog in de lijst staat, kon niet weg.", "What is still in the list could not be removed.")).size(15.0).color(ZACHT));
+                    });
+                }
+                if !is_admin() {
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new(t("Windows-mappen (Windows Temp, Prefetch, Update-cache, logbestanden) kunnen alleen als beheerder worden opgeruimd.", "Windows folders (Windows Temp, Prefetch, Update cache, logs) can only be cleaned as administrator.")).size(15.0).color(LETOP));
+                        if ui.add(egui::Button::new(RichText::new(t("Herstart als beheerder", "Restart as administrator")).size(15.0).color(TEKST)).fill(PANEL2).corner_radius(8.0)).clicked() {
+                            if !herstart_beheerder("schoon") { self.meld(t("Herstarten als beheerder is geannuleerd.", "Restart as administrator was cancelled.")); }
+                        }
+                    });
+                }
                 ui.add_space(6.0);
                 for c in self.cats.iter_mut() {
                     egui::Frame::new().fill(PANEL).corner_radius(8.0).inner_margin(egui::Margin::symmetric(12, 6)).show(ui, |ui| {
